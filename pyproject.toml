@@ -5,6 +5,7 @@ description = "DeepFashion In-Shop Clothes Retrieval (HOG, VGG-16, FAISS, and Cl
 requires-python = ">=3.12"
 dependencies = [
     "faiss-cpu>=1.16.0",
+    "gradio>=6.32.0",
     "ipykernel>=7.4.0",
     "jupyter>=1.1.1",
     "matplotlib>=3.11.2",
