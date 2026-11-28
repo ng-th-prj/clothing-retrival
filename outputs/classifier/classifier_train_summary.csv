@@ -1,0 +1,4 @@
+Preprocessing,Fit Images,Val Images,Best Val Accuracy,Train Time (s)
+Raw (No Crop),5307,1016,0.812992125984252,242.5
+BBox Crop,5307,1016,0.9488188976377953,213.8
+Seg Crop,3066,604,0.9420529801324503,188.4
