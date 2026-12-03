@@ -22,6 +22,7 @@ import threading
 import zipfile
 from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import faiss
 import gradio as gr
@@ -82,11 +83,20 @@ CUSTOM_CSS = """
     min-width: 0 !important;
     max-width: 100% !important;
 }
-#left-pane table {
-    display: block;
-    max-width: 100%;
+#left-pane .prose, #left-pane .md {
     overflow-x: auto;
+    max-width: 100%;
+}
+#left-pane table {
+    width: 100%;
+    border-collapse: collapse;
     font-size: 0.85rem;
+}
+.mode-split-row {
+    flex-wrap: nowrap !important;
+}
+.mode-split-row > * {
+    min-width: 0 !important;
 }
 @media (max-width: 900px) {
     #main-layout {
@@ -97,6 +107,34 @@ CUSTOM_CSS = """
         max-height: none;
         overflow-y: visible !important;
     }
+    .mode-split-row {
+        flex-wrap: wrap !important;
+    }
+}
+.result-gallery.method-hit {
+    border: 2px solid #22c55e !important;
+    box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.35) !important;
+    border-radius: 8px !important;
+}
+.result-gallery.method-miss {
+    border: 2px solid #ef4444 !important;
+    box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35) !important;
+    border-radius: 8px !important;
+}
+.result-gallery.method-miss .grid-wrap {
+    position: relative !important;
+}
+.result-gallery.method-miss .grid-wrap::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: rgba(107, 114, 128, 0.32);
+    pointer-events: none;
+    z-index: 5;
+    border-radius: inherit;
+}
+.result-gallery.method-miss .grid-wrap img {
+    filter: grayscale(40%) brightness(0.85);
 }
 """
 
@@ -444,14 +482,24 @@ def first_hit_rank(pipeline: dict, hits: list[tuple[float, int]], true_item_id: 
     return None
 
 
+def gallery_status_classes(pipeline: dict, results: dict, true_item_id: str | None) -> list[str]:
+    if true_item_id is None:
+        return ["result-gallery"]
+    has_match = first_hit_rank(pipeline, results["hits"], true_item_id) is not None
+    return ["result-gallery", "method-hit" if has_match else "method-miss"]
+
+
 def render_gallery(pipeline: dict, results: dict, true_item_id: str | None) -> list[tuple[Image.Image, str]]:
     gallery = []
     for rank, (score, row) in enumerate(results["hits"], start=1):
         item_id = pipeline["gallery_item_ids"][row]
         caption = f"#{rank} · {item_id} · {score:.3f}"
+        thumb = read_zip_thumbnail(pipeline["gallery_names"][row])
         if true_item_id is not None and item_id == true_item_id:
             caption = f"match · {caption}"
-        gallery.append((read_zip_thumbnail(pipeline["gallery_names"][row]), caption))
+            thumb = thumb.copy()
+            ImageDraw.Draw(thumb).rectangle([0, 0, thumb.width - 1, thumb.height - 1], outline=(34, 197, 94), width=10)
+        gallery.append((thumb, caption))
     return gallery
 
 
@@ -561,31 +609,123 @@ def gallery_count() -> int:
     return database_count() * len(SEARCH_MODES)
 
 
+def default_crop_state() -> dict:
+    """Idle 2-click crop state: no pending corner, no stashed original image."""
+    return {"active": False, "first_point": None, "original": None}
+
+
+def draw_crop_marker(image: Image.Image, point: tuple[int, int]) -> Image.Image:
+    """RGB copy of `image` with a crosshair + circle marking the first crop corner."""
+    marked = image.convert("RGB").copy()
+    x, y = int(point[0]), int(point[1])
+    arm = max(6, min(marked.width, marked.height) // 20)
+    color = (255, 96, 0)
+    drawer = ImageDraw.Draw(marked)
+    drawer.line([(x - arm, y), (x + arm, y)], fill=color, width=3)
+    drawer.line([(x, y - arm), (x, y + arm)], fill=color, width=3)
+    drawer.ellipse([x - arm // 2, y - arm // 2, x + arm // 2, y + arm // 2], outline=color, width=3)
+    return marked
+
+
+def on_start_crop(query_image, crop_state):
+    if query_image is None:
+        return (
+            gr.update(),
+            default_crop_state(),
+            gr.update(value="Upload or select a query image first.", visible=True),
+        )
+    base = (crop_state or {}).get("original") or query_image.copy()
+    return (
+        base,
+        {"active": True, "first_point": None, "original": base},
+        gr.update(value="Crop mode: click **corner 1** (e.g. top-left) on the image above.", visible=True),
+    )
+
+
+def on_image_select(query_image, crop_state, query_record, use_gt_crop, evt: gr.SelectData):
+    """Two clicks on the image: mark corner 1, then crop to the rectangle and search."""
+    noop_outputs = tuple(gr.update() for _ in range(2 + len(APP["gallery_order"]) + gallery_count()))
+    if query_image is None or not (crop_state or {}).get("active") or evt is None or evt.index is None:
+        return (gr.update(), crop_state, gr.update(), *noop_outputs)
+
+    x, y = int(evt.index[0]), int(evt.index[1])
+    base = crop_state.get("original") or query_image.copy()
+    if crop_state.get("first_point") is None:
+        marked = draw_crop_marker(base, (x, y))
+        next_state = {"active": True, "first_point": (x, y), "original": base}
+        return (
+            marked,
+            next_state,
+            gr.update(
+                value=f"Corner 1 set at ({x}, {y}) — click **corner 2** (opposite corner) to crop & search.",
+                visible=True,
+            ),
+            *noop_outputs,
+        )
+
+    x_1, y_1 = crop_state["first_point"]
+    box = clamp_bounding_box(min(x_1, x), min(y_1, y), max(x_1, x), max(y_1, y), base.width, base.height)
+    cropped = base.crop(box)
+    next_state = {"active": False, "first_point": None, "original": base}
+    hint = gr.update(
+        value=f"Cropped to {cropped.width}×{cropped.height}px. Click **Reset crop** to restore original.",
+        visible=True,
+    )
+    return (cropped, next_state, hint, *on_search(cropped, query_record, use_gt_crop))
+
+
+def on_reset_crop(query_image, crop_state, query_record, use_gt_crop):
+    original = (crop_state or {}).get("original") or query_image
+    return (
+        original,
+        default_crop_state(),
+        gr.update(value="", visible=False),
+        *on_search(original, query_record, use_gt_crop),
+    )
+
+
 def on_search(query_image, query_record, use_gt_crop):
     use_gt_crop = bool(use_gt_crop)
     active = set(active_pipeline_keys(use_gt_crop))
     show_multi = len(active) > 1
     accordion_updates = [gr.update(visible=(key in active)) for key in APP["gallery_order"]]
-    if query_image is None:
+    image = query_image
+    if image is None:
         return (
             gr.update(value=[], visible=show_multi),
             *accordion_updates,
-            *[[] for _ in range(gallery_count())],
+            *[gr.update(value=[], elem_classes=["result-gallery"]) for _ in range(gallery_count())],
             "Upload a query image or press **Random test query**.",
         )
-    retrieved = retrieve_all(query_image, query_record, use_gt_crop)
+    retrieved = retrieve_all(image, query_record, use_gt_crop)
     true_item_id = query_record["item_id"] if query_record is not None else None
     preprocessed, result_galleries = render_all(retrieved, true_item_id)
+    gallery_updates = []
+    for gallery_items, (pipeline_key, feature_key, mode) in zip(result_galleries, database_order()):
+        if pipeline_key in retrieved["pipelines"]:
+            classes = gallery_status_classes(
+                APP["pipelines"][pipeline_key],
+                retrieved["databases"][(pipeline_key, feature_key, mode)],
+                true_item_id,
+            )
+        else:
+            classes = ["result-gallery"]
+        gallery_updates.append(gr.update(value=gallery_items, elem_classes=classes))
     return (
         gr.update(value=preprocessed, visible=show_multi),
         *accordion_updates,
-        *result_galleries,
+        *gallery_updates,
         format_info(retrieved, query_record, use_gt_crop),
     )
 
 
 def on_upload(query_image, use_gt_crop):
-    return (None, *on_search(query_image, None, use_gt_crop))
+    return (
+        None,
+        default_crop_state(),
+        gr.update(value="", visible=False),
+        *on_search(query_image, None, use_gt_crop),
+    )
 
 
 def on_random(use_gt_crop):
@@ -596,25 +736,38 @@ def on_random(use_gt_crop):
         return (
             None,
             None,
+            default_crop_state(),
+            gr.update(value="", visible=False),
             gr.update(value=[], visible=show_multi),
             *accordion_updates,
-            *[[] for _ in range(gallery_count())],
+            *[gr.update(value=[], elem_classes=["result-gallery"]) for _ in range(gallery_count())],
             "No evaluable query rows were found.",
         )
     query_record = random.choice(APP["query_rows"])
     query_image = read_zip_image(query_record["image_name"])
-    return (query_image, query_record, *on_search(query_image, query_record, use_gt_crop))
+    return (
+        query_image,
+        query_record,
+        default_crop_state(),
+        gr.update(value="", visible=False),
+        *on_search(query_image, query_record, use_gt_crop),
+    )
 
 
 def build_demo():
     with gr.Blocks(title="DeepFashion In-shop Retrieval Demo", fill_width=True) as demo:
         query_state = gr.State(None)
+        crop_state = gr.State({"active": False, "first_point": None, "original": None})
         result_galleries = []
         pipeline_accordions = []
         with gr.Row(equal_height=False, elem_id="main-layout"):
             with gr.Column(scale=1, elem_id="left-pane"):
                 query_image = gr.Image(type="pil", label="Query image", height=300)
                 search_button = gr.Button("Search", variant="primary")
+                with gr.Row():
+                    crop_button = gr.Button("Crop garment")
+                    reset_crop_button = gr.Button("Reset crop")
+                crop_hint = gr.Markdown("", visible=False)
                 random_button = gr.Button("Random test query")
                 use_gt_crop = gr.Checkbox(
                     label="Use dataset GT crop for BBox/Seg (eval.ipynb mode)",
@@ -630,6 +783,11 @@ def build_demo():
                 )
                 info = gr.Markdown("Upload a query image or press **Random test query**.")
             with gr.Column(scale=3, elem_id="right-pane"):
+                with gr.Row(equal_height=False, elem_classes=["mode-split-row"]):
+                    with gr.Column(scale=1):
+                        gr.Markdown("### Non-routed (Flat search)")
+                    with gr.Column(scale=1):
+                        gr.Markdown("### Classifier-Routed search")
                 for pipeline_key in APP["gallery_order"]:
                     pipeline = APP["pipelines"][pipeline_key]
                     with gr.Accordion(
@@ -639,24 +797,48 @@ def build_demo():
                     ) as accordion:
                         pipeline_accordions.append(accordion)
                         for feature_key, feature_label in FEATURES:
-                            for mode, mode_label in SEARCH_MODES:
-                                scope = "whole gallery" if mode == "flat" else "predicted type only"
-                                result_galleries.append(
-                                    gr.Gallery(
-                                        label=(
-                                            f"{pipeline['label']} + {feature_label} — {mode_label}: "
-                                            f"top {TOP_K} ({scope})"
-                                        ),
-                                        columns=10,
-                                        rows=2,
-                                        height="auto",
-                                        object_fit="contain",
-                                    )
-                                )
+                            with gr.Row(equal_height=False, elem_classes=["mode-split-row"]):
+                                for mode, _ in SEARCH_MODES:
+                                    with gr.Column(scale=1):
+                                        scope = "whole gallery" if mode == "flat" else "predicted type only"
+                                        result_galleries.append(
+                                            gr.Gallery(
+                                                label=(
+                                                    f"{pipeline['label']} + {feature_label} — "
+                                                    f"{'Flat' if mode == 'flat' else 'Routed'}: "
+                                                    f"top {TOP_K} ({scope})"
+                                                ),
+                                                columns=5,
+                                                rows=4,
+                                                height="auto",
+                                                object_fit="contain",
+                                                elem_classes=["result-gallery"],
+                                            )
+                                        )
         outputs = [preprocessed_gallery, *pipeline_accordions, *result_galleries, info]
         search_button.click(on_search, [query_image, query_state, use_gt_crop], outputs)
-        query_image.upload(on_upload, [query_image, use_gt_crop], [query_state, *outputs])
-        random_button.click(on_random, [use_gt_crop], [query_image, query_state, *outputs])
+        crop_button.click(on_start_crop, [query_image, crop_state], [query_image, crop_state, crop_hint])
+        reset_crop_button.click(
+            on_reset_crop,
+            [query_image, crop_state, query_state, use_gt_crop],
+            [query_image, crop_state, crop_hint, *outputs],
+        )
+        query_image.select(
+            on_image_select,
+            [query_image, crop_state, query_state, use_gt_crop],
+            [query_image, crop_state, crop_hint, *outputs],
+        )
+        query_image.upload(
+            on_upload, [query_image, use_gt_crop], [query_state, crop_state, crop_hint, *outputs]
+        )
+        query_image.clear(
+            on_upload, [query_image, use_gt_crop], [query_state, crop_state, crop_hint, *outputs]
+        )
+        random_button.click(
+            on_random,
+            [use_gt_crop],
+            [query_image, query_state, crop_state, crop_hint, *outputs],
+        )
         use_gt_crop.change(on_search, [query_image, query_state, use_gt_crop], outputs)
     return demo
 
@@ -765,6 +947,31 @@ def run_self_test(count: int = 5) -> None:
     expected_galleries = gallery_count()
     accordion_count = len(APP["gallery_order"])
     expected_outputs = 1 + accordion_count + expected_galleries + 1
+
+    # The query widget is a plain gr.Image (PIL value). Exercise the 2-click crop:
+    # corner 1 marks the image, corner 2 crops to the rectangle, reset restores it.
+    crop_probe = Image.new("RGB", (120, 160), WHITE_BG)
+    started_image, started_state, _ = on_start_crop(crop_probe, default_crop_state())
+    assert started_state["active"] and started_state["first_point"] is None, "crop mode must start armed"
+    assert started_image.size == crop_probe.size, "starting a crop must keep the image size"
+
+    marked_image, marked_state, _, *_ = on_image_select(
+        started_image, started_state, None, False, SimpleNamespace(index=[10, 10])
+    )
+    assert marked_state["first_point"] == (10, 10), "first click must record corner 1"
+    assert marked_image.size == crop_probe.size, "first click must not crop yet"
+
+    cropped_image, cropped_state, _, *_ = on_image_select(
+        marked_image, marked_state, None, False, SimpleNamespace(index=[60, 80])
+    )
+    assert cropped_image.size == (50, 70), f"2-click crop size {cropped_image.size} != (50, 70)"
+    assert not cropped_state["active"], "crop mode must switch off after the second click"
+
+    restored_image, restored_state, _, *_ = on_reset_crop(cropped_image, cropped_state, None, False)
+    assert restored_image.size == crop_probe.size, "reset crop must restore the original image"
+    assert restored_state == default_crop_state(), "reset crop must clear the crop state"
+    assert on_start_crop(None, default_crop_state())[2]["visible"] is True, "empty crop must warn"
+
     for query_index in range(1, count + 1):
         query_record = random.choice(APP["query_rows"])
         true_item_id = query_record["item_id"]
@@ -825,18 +1032,49 @@ def run_self_test(count: int = 5) -> None:
             ]
             for pipeline_key, pipeline_galleries in zip(APP["gallery_order"], gallery_chunks):
                 is_active = pipeline_key in retrieved["pipelines"]
-                for gallery, database_key in zip(pipeline_galleries, (
+                for gallery_update, database_key in zip(pipeline_galleries, (
                     (pipeline_key, feature_key, mode)
                     for feature_key, _ in FEATURES
                     for mode, _ in SEARCH_MODES
                 )):
                     if is_active:
                         expected = min(TOP_K, retrieved["databases"][database_key]["size"])
-                        assert len(gallery) == expected, (
-                            f"UI gallery size mismatch for {database_key}: {len(gallery)} != {expected}"
+                        assert len(gallery_update["value"]) == expected, (
+                            f"UI gallery size mismatch for {database_key}: "
+                            f"{len(gallery_update['value'])} != {expected}"
+                        )
+                        pipeline = APP["pipelines"][pipeline_key]
+                        hit_rank = first_hit_rank(
+                            pipeline, retrieved["databases"][database_key]["hits"], true_item_id
+                        )
+                        expected_classes = ["result-gallery", "method-hit" if hit_rank is not None else "method-miss"]
+                        assert gallery_update["elem_classes"] == expected_classes, (
+                            f"UI gallery hit/miss classes mismatch for {database_key}: "
+                            f"{gallery_update['elem_classes']} != {expected_classes}"
                         )
                     else:
-                        assert gallery == [], f"UI gallery for inactive {database_key} should be empty"
+                        assert gallery_update["value"] == [], (
+                            f"UI gallery for inactive {database_key} should be empty"
+                        )
+                        assert gallery_update["elem_classes"] == ["result-gallery"], (
+                            f"UI gallery for inactive {database_key} should be neutral, "
+                            f"got {gallery_update['elem_classes']}"
+                        )
+
+            # No ground truth (uploaded image): every result gallery must stay neutral.
+            neutral_outputs = on_search(raw_image, None, use_gt_crop)
+            for gallery_update in neutral_outputs[1 + accordion_count : -1]:
+                assert gallery_update["elem_classes"] == ["result-gallery"], (
+                    f"result galleries must be neutral without ground truth, got {gallery_update['elem_classes']}"
+                )
+            # Empty query: neutral galleries with empty values, same output shape.
+            empty_outputs = on_search(None, None, use_gt_crop)
+            assert len(empty_outputs) == expected_outputs, "empty on_search output count mismatch"
+            for gallery_update in empty_outputs[1 + accordion_count : -1]:
+                assert gallery_update["value"] == [], "empty on_search must clear every result gallery"
+                assert gallery_update["elem_classes"] == ["result-gallery"], (
+                    "empty on_search must reset result galleries to neutral"
+                )
 
             print(f"  mode: {'dataset GT crops (eval.ipynb)' if use_gt_crop else 'raw query only (realistic)'}"
                   f" · pipelines: {', '.join(APP['pipelines'][key]['label'] for key in active_keys)}")
