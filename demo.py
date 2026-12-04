@@ -524,6 +524,21 @@ def render_all(retrieved: dict, true_item_id: str | None = None) -> tuple[list, 
 # --------------------------------------------------------------------------------------
 
 
+def query_pool_note() -> str:
+    """One-line description of the exact test-query pool the random button samples from."""
+    if "seg" in APP["pipelines"] and APP["query_seg_masks"]:
+        return (
+            f"Test query pool: **{len(APP['query_rows']):,}** / {APP['total_front_view_queries']:,} "
+            f"front-view (`pose_type=1`) test queries ({APP['query_item_count']:,} items — common "
+            "subset with seg mask & present in all 3 galleries)."
+        )
+    return (
+        f"Test query pool: **{len(APP['query_rows']):,}** / {APP['total_front_view_queries']:,} "
+        f"front-view (`pose_type=1`) test queries ({APP['query_item_count']:,} items present in all "
+        "loaded galleries)."
+    )
+
+
 def format_info(retrieved: dict, query_record: dict | None, use_gt_crop: bool = False) -> str:
     true_item_id = query_record["item_id"] if query_record is not None else None
     true_type = int(query_record["clothes_type"]) if query_record is not None else None
@@ -549,7 +564,7 @@ def format_info(retrieved: dict, query_record: dict | None, use_gt_crop: bool = 
             )
         ground_truth = (
             f"#### Ground truth\nitem **{true_item_id}** · clothes type **{CLASS_NAMES[true_type - 1]}**"
-            f"\n\n{preprocessing}"
+            f"\n\n{preprocessing}\n\n{query_pool_note()}"
         )
 
     prediction_rows = ["| Pipeline | Pred | Conf | Route |", "| --- | --- | --- | --- |"]
@@ -685,7 +700,7 @@ def on_reset_crop(query_image, crop_state, query_record, use_gt_crop):
 
 
 def on_search(query_image, query_record, use_gt_crop):
-    use_gt_crop = bool(use_gt_crop)
+    use_gt_crop = bool(use_gt_crop) and (query_record is not None)
     active = set(active_pipeline_keys(use_gt_crop))
     show_multi = len(active) > 1
     accordion_updates = [gr.update(visible=(key in active)) for key in APP["gallery_order"]]
@@ -720,17 +735,21 @@ def on_search(query_image, query_record, use_gt_crop):
 
 
 def on_upload(query_image, use_gt_crop):
+    can_crop = query_image is not None
     return (
         None,
         default_crop_state(),
         gr.update(value="", visible=False),
-        *on_search(query_image, None, use_gt_crop),
+        gr.update(interactive=can_crop),
+        gr.update(interactive=can_crop),
+        gr.update(value=False, interactive=False),
+        *on_search(query_image, None, False),
     )
 
 
 def on_random(use_gt_crop):
     if not APP["query_rows"]:
-        active = set(active_pipeline_keys(bool(use_gt_crop)))
+        active = set(active_pipeline_keys(False))
         show_multi = len(active) > 1
         accordion_updates = [gr.update(visible=(key in active)) for key in APP["gallery_order"]]
         return (
@@ -738,6 +757,9 @@ def on_random(use_gt_crop):
             None,
             default_crop_state(),
             gr.update(value="", visible=False),
+            gr.update(interactive=False),
+            gr.update(interactive=False),
+            gr.update(value=False, interactive=False),
             gr.update(value=[], visible=show_multi),
             *accordion_updates,
             *[gr.update(value=[], elem_classes=["result-gallery"]) for _ in range(gallery_count())],
@@ -750,7 +772,10 @@ def on_random(use_gt_crop):
         query_record,
         default_crop_state(),
         gr.update(value="", visible=False),
-        *on_search(query_image, query_record, use_gt_crop),
+        gr.update(interactive=False),
+        gr.update(interactive=False),
+        gr.update(value=True, interactive=False),
+        *on_search(query_image, query_record, True),
     )
 
 
@@ -765,13 +790,17 @@ def build_demo():
                 query_image = gr.Image(type="pil", label="Query image", height=300)
                 search_button = gr.Button("Search", variant="primary")
                 with gr.Row():
-                    crop_button = gr.Button("Crop garment")
-                    reset_crop_button = gr.Button("Reset crop")
+                    crop_button = gr.Button("Crop garment", interactive=False)
+                    reset_crop_button = gr.Button("Reset crop", interactive=False)
                 crop_hint = gr.Markdown("", visible=False)
-                random_button = gr.Button("Random test query")
+                random_button = gr.Button(
+                    f"Random test query ({len(APP['query_rows']):,} / "
+                    f"{APP['total_front_view_queries']:,} front-view)"
+                )
                 use_gt_crop = gr.Checkbox(
                     label="Use dataset GT crop for BBox/Seg (eval.ipynb mode)",
                     value=False,
+                    interactive=False,
                 )
                 preprocessed_gallery = gr.Gallery(
                     label="Pipeline query inputs (Raw / BBox / Seg)",
@@ -781,7 +810,9 @@ def build_demo():
                     object_fit="contain",
                     visible=False,
                 )
-                info = gr.Markdown("Upload a query image or press **Random test query**.")
+                info = gr.Markdown(
+                    "Upload a query image or press **Random test query**.\n\n" + query_pool_note()
+                )
             with gr.Column(scale=3, elem_id="right-pane"):
                 with gr.Row(equal_height=False, elem_classes=["mode-split-row"]):
                     with gr.Column(scale=1):
@@ -829,17 +860,30 @@ def build_demo():
             [query_image, crop_state, crop_hint, *outputs],
         )
         query_image.upload(
-            on_upload, [query_image, use_gt_crop], [query_state, crop_state, crop_hint, *outputs]
+            on_upload,
+            [query_image, use_gt_crop],
+            [query_state, crop_state, crop_hint, crop_button, reset_crop_button, use_gt_crop, *outputs],
         )
         query_image.clear(
-            on_upload, [query_image, use_gt_crop], [query_state, crop_state, crop_hint, *outputs]
+            on_upload,
+            [query_image, use_gt_crop],
+            [query_state, crop_state, crop_hint, crop_button, reset_crop_button, use_gt_crop, *outputs],
         )
         random_button.click(
             on_random,
             [use_gt_crop],
-            [query_image, query_state, crop_state, crop_hint, *outputs],
+            [
+                query_image,
+                query_state,
+                crop_state,
+                crop_hint,
+                crop_button,
+                reset_crop_button,
+                use_gt_crop,
+                *outputs,
+            ],
         )
-        use_gt_crop.change(on_search, [query_image, query_state, use_gt_crop], outputs)
+        use_gt_crop.input(on_search, [query_image, query_state, use_gt_crop], outputs)
     return demo
 
 
@@ -916,6 +960,8 @@ def load_resources(outputs_dir: str, dataset_dir: str) -> None:
         gallery_order=[spec["key"] for spec in PIPELINES if spec["key"] in pipelines],
         query_seg_masks=seg_masks,
         query_rows=query_rows.reset_index(drop=True).to_dict("records"),
+        total_front_view_queries=len(query_frame),
+        query_item_count=int(query_rows["item_id"].nunique()),
     )
 
     print(f"Loaded {len(APP['gallery_order'])} of {len(PIPELINES)} pipelines on {device.type}: "
@@ -971,6 +1017,26 @@ def run_self_test(count: int = 5) -> None:
     assert restored_image.size == crop_probe.size, "reset crop must restore the original image"
     assert restored_state == default_crop_state(), "reset crop must clear the crop state"
     assert on_start_crop(None, default_crop_state())[2]["visible"] is True, "empty crop must warn"
+
+    # The GT-crop toggle only makes sense for a dataset query: uploads force it off and
+    # gray it out, while Random test query checks and locks it on. The crop buttons follow the
+    # loaded image: enabled for an upload, grayed out for a random query or no image.
+    upload_outputs = on_upload(crop_probe, True)
+    assert len(upload_outputs) == 6 + expected_outputs, "on_upload output count mismatch"
+    assert upload_outputs[3]["interactive"] is True, "uploading must enable the crop buttons"
+    assert upload_outputs[4]["interactive"] is True, "uploading must enable the reset-crop button"
+    assert upload_outputs[5]["value"] is False, "uploading must uncheck the GT-crop toggle"
+    assert upload_outputs[5]["interactive"] is False, "uploading must gray out the GT-crop toggle"
+    cleared_outputs = on_upload(None, True)
+    assert len(cleared_outputs) == 6 + expected_outputs, "on_upload (cleared) output count mismatch"
+    assert cleared_outputs[3]["interactive"] is False, "clearing must gray out the crop button"
+    assert cleared_outputs[4]["interactive"] is False, "clearing must gray out the reset-crop button"
+    random_outputs = on_random(False)
+    assert len(random_outputs) == 7 + expected_outputs, "on_random output count mismatch"
+    assert random_outputs[4]["interactive"] is False, "a random test query must gray out the crop button"
+    assert random_outputs[5]["interactive"] is False, "a random test query must gray out the reset-crop button"
+    assert random_outputs[6]["value"] is True, "a random test query must check the GT-crop toggle"
+    assert random_outputs[6]["interactive"] is False, "a random test query must lock the GT-crop toggle"
 
     for query_index in range(1, count + 1):
         query_record = random.choice(APP["query_rows"])
