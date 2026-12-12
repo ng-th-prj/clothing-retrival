@@ -3,3 +3,6 @@
 __pycache__
 /dataset
 /demo_test
+/draft/**
+!/draft/**/
+!/draft/**/*.ipynb
